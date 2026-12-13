@@ -938,7 +938,7 @@ fn drive_files_view(app: &App) -> Element<'_, Message> {
                         })
                         .size(13)
                         .color(c.text_secondary),
-                        text("Use Upload or New Folder above, or save files directly into the mounted folder for real-time cloud sync.")
+                        text("Drag and drop files or folders into this window, or use Upload / New Folder above for real-time cloud sync.")
                             .size(11)
                             .color(c.text_muted),
                     ]

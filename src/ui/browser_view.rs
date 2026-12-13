@@ -54,16 +54,44 @@ pub fn view(app: &App) -> Element<'_, Message> {
     nav_items = nav_items.push(Space::new(0, 8));
     nav_items = nav_items.push(text("Cloud Drives").size(12).color(c.text_muted));
 
-    if app.remotes_loading {
+    if app.remotes_loading && app.accounts.is_empty() {
         nav_items = nav_items.push(text("Scanning drives...").size(11).color(c.text_muted));
-    } else if app.remotes.is_empty() {
+    } else if app.accounts.is_empty() && app.remotes.is_empty() {
         nav_items = nav_items.push(
             text("No cloud drives yet. Click Add Cloud Account.")
                 .size(11)
                 .color(c.text_muted),
         );
     } else {
+        let mut shown_remotes = std::collections::HashSet::new();
+        for (idx, acc) in app.accounts.iter().enumerate() {
+            shown_remotes.insert(acc.remote_name.clone());
+            let target = if app.is_mount_ready(acc.id) {
+                acc.mount_target.clone()
+            } else {
+                format!("{}:", acc.remote_name)
+            };
+            let is_selected = app.browser_target_path == target
+                || app.browser_target_path.starts_with(&format!("{}/", target.trim_end_matches('/')));
+            nav_items = nav_items.push(
+                button(
+                    row![
+                        theme::brand_svg(theme::provider_svg_bytes(&acc.provider), 16.0),
+                        text(acc.explorer_title(idx)).size(12).color(c.text_primary),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .on_press(Message::NavigateTo(target))
+                .width(Length::Fill)
+                .style(theme::file_row_button(is_selected))
+                .padding([6, 8]),
+            );
+        }
         for (name, rtype) in &app.remotes {
+            if shown_remotes.contains(name) {
+                continue;
+            }
             let root = format!("{name}:");
             let is_selected = app.browser_target_path == root
                 || app.browser_target_path.starts_with(&format!("{root}/"));

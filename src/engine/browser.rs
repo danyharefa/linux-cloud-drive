@@ -131,8 +131,18 @@ async fn list_remote_path(bin: PathBuf, path: &str) -> Result<Vec<LsEntry>, Brow
     }
 
     let mut entries: Vec<LsEntry> = serde_json::from_slice(&output.stdout)?;
+    normalize_remote_entry_paths(path, &mut entries);
     sort_entries(&mut entries);
     Ok(entries)
+}
+
+/// Ensures every remote `LsEntry::path` is a full navigable remote path (`remote:dir/item`).
+pub fn normalize_remote_entry_paths(parent_remote: &str, entries: &mut [LsEntry]) {
+    for entry in entries {
+        if !entry.name.trim().is_empty() && !is_remote_path(&entry.path) {
+            entry.path = join_path(parent_remote, &entry.name);
+        }
+    }
 }
 
 async fn list_local_path(path: PathBuf) -> Result<Vec<LsEntry>, BrowserError> {
@@ -146,11 +156,16 @@ async fn list_local_path(path: PathBuf) -> Result<Vec<LsEntry>, BrowserError> {
             .as_ref()
             .and_then(|m| i64::try_from(m.len()).ok())
             .unwrap_or(0);
+        let mod_time = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(|st| chrono::DateTime::<chrono::Utc>::from(st).to_rfc3339())
+            .unwrap_or_default();
         entries.push(LsEntry {
             path: entry.path().to_string_lossy().into_owned(),
             name,
             size,
-            mod_time: String::new(),
+            mod_time,
             is_dir,
         });
     }
@@ -219,5 +234,28 @@ mod tests {
         assert_eq!(join_path("goog:Backup", "2026"), "goog:Backup/2026");
         assert_eq!(parent_path("goog:Backup/2026").as_deref(), Some("goog:Backup"));
         assert_eq!(parent_path("goog:Backup").as_deref(), Some("goog:"));
+    }
+
+    #[test]
+    fn normalizes_remote_entry_paths_to_full_remote_paths() {
+        let mut entries = vec![
+            LsEntry {
+                path: "Docs".to_string(),
+                name: "Docs".to_string(),
+                size: -1,
+                mod_time: String::new(),
+                is_dir: true,
+            },
+            LsEntry {
+                path: "report.pdf".to_string(),
+                name: "report.pdf".to_string(),
+                size: 42,
+                mod_time: String::new(),
+                is_dir: false,
+            },
+        ];
+        normalize_remote_entry_paths("my_drive:Work", &mut entries);
+        assert_eq!(entries[0].path, "my_drive:Work/Docs");
+        assert_eq!(entries[1].path, "my_drive:Work/report.pdf");
     }
 }

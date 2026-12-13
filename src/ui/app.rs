@@ -149,6 +149,7 @@ pub struct App {
     pub search_query: String,
     pub search_input_id: text_input::Id,
     pub status_notice: Option<StatusNotice>,
+    pub drag_hover_active: bool,
     pub dash_inside_drive: bool,
     pub compact_drive_cards: bool,
     pub local_disk_space: Option<LocalDiskSpace>,
@@ -220,6 +221,9 @@ pub enum Message {
     // Window, Tray, & Global Shortcuts
     WindowOpened(window::Id),
     CloseRequested(window::Id),
+    WindowFileHovered,
+    WindowFileDropped(PathBuf),
+    WindowFilesHoveredLeft,
     InstanceWakeup,
     TrayEvent(TrayAction),
     SelectTab(Tab),
@@ -466,6 +470,7 @@ impl App {
             search_query: String::new(),
             search_input_id: text_input::Id::new("explorer-search-input"),
             status_notice: initial_notice,
+            drag_hover_active: false,
             dash_inside_drive: false,
             compact_drive_cards: false,
             local_disk_space: platform::local_disk_space("/"),
@@ -520,6 +525,20 @@ impl App {
             app.fetch_browser_task(home_dir, 1),
         ];
 
+        for acc in &app.accounts {
+            let target = acc.mount_target.clone();
+            if !platform::is_mount_healthy(&target) {
+                startup_tasks.push(
+                    Task::perform(
+                        async move {
+                            platform::sync_file_manager_bookmark(&target, "", false).await;
+                        },
+                        |()| (),
+                    )
+                    .discard(),
+                );
+            }
+        }
         let auto_mount_ids: Vec<Uuid> = app
             .accounts
             .iter()
@@ -639,6 +658,15 @@ impl App {
             {
                 Some(Message::CopySelectedShortcut)
             }
+            iced::Event::Window(iced::window::Event::FileHovered(_)) => {
+                Some(Message::WindowFileHovered)
+            }
+            iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+                Some(Message::WindowFileDropped(path))
+            }
+            iced::Event::Window(iced::window::Event::FilesHoveredLeft) => {
+                Some(Message::WindowFilesHoveredLeft)
+            }
             iced::Event::Window(iced::window::Event::Unfocused) => {
                 Some(Message::LogModifiersChanged(false))
             }
@@ -651,6 +679,61 @@ impl App {
     pub fn selected_account(&self) -> Option<&CloudAccount> {
         self.selected_account_id
             .and_then(|id| self.accounts.iter().find(|a| a.id == id))
+    }
+
+    /// True only when a drive's mount subprocess has verified FUSE + loopback RC readiness.
+    pub fn is_mount_ready(&self, id: Uuid) -> bool {
+        self.active_mounts.get(&id).is_some_and(|h| h.ready)
+    }
+
+    /// Resolves the target destination `(dest_path, is_local_mounted, friendly_label)` for drag-and-drop uploads.
+    pub fn resolve_drop_upload_target(&self) -> Option<(String, bool, String)> {
+        if self.active_tab == Tab::Home && self.dash_inside_drive && !self.dash_current_path.is_empty()
+        {
+            let acc = self.selected_account()?;
+            let is_local = self.is_mount_ready(acc.id) && !browser::is_remote_path(&self.dash_current_path);
+            let idx = self
+                .accounts
+                .iter()
+                .position(|a| a.id == acc.id)
+                .unwrap_or(0);
+            return Some((self.dash_current_path.clone(), is_local, acc.explorer_title(idx)));
+        }
+        if self.active_tab == Tab::Browser && !self.browser_loaded_path.is_empty() {
+            let cur = &self.browser_loaded_path;
+            if browser::is_remote_path(cur) {
+                return Some((cur.clone(), false, cur.clone()));
+            }
+            if let Some((idx, acc)) = self.accounts.iter().enumerate().find(|(_, a)| {
+                self.is_mount_ready(a.id)
+                    && (cur == &a.mount_target
+                        || cur.starts_with(&format!("{}/", a.mount_target.trim_end_matches('/'))))
+            }) {
+                return Some((cur.clone(), true, acc.explorer_title(idx)));
+            }
+        }
+        let target_acc = self
+            .selected_account()
+            .or_else(|| self.accounts.iter().find(|a| self.is_mount_ready(a.id)))
+            .or_else(|| self.accounts.first())?;
+        let idx = self
+            .accounts
+            .iter()
+            .position(|a| a.id == target_acc.id)
+            .unwrap_or(0);
+        if self.is_mount_ready(target_acc.id) {
+            Some((
+                target_acc.mount_target.clone(),
+                true,
+                target_acc.explorer_title(idx),
+            ))
+        } else {
+            Some((
+                format!("{}:", target_acc.remote_name),
+                false,
+                target_acc.explorer_title(idx),
+            ))
+        }
     }
 
     fn resolve_engine(&self) -> Result<PathBuf, String> {
@@ -677,6 +760,49 @@ impl App {
                 } else {
                     self.request_graceful_exit()
                 }
+            }
+            Message::WindowFileHovered => {
+                self.drag_hover_active = true;
+                Task::none()
+            }
+            Message::WindowFilesHoveredLeft => {
+                self.drag_hover_active = false;
+                Task::none()
+            }
+            Message::WindowFileDropped(path) => {
+                self.drag_hover_active = false;
+                if self.add_account_modal.is_some() || self.confirm_modal.is_some() {
+                    return Task::none();
+                }
+                let Some((dest_dir, is_local_mount, label)) = self.resolve_drop_upload_target()
+                else {
+                    self.set_notice("Add a cloud account first before dragging files to upload.", true);
+                    return Task::none();
+                };
+                let bin = match self.resolve_engine() {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.set_notice(err, true);
+                        return Task::none();
+                    }
+                };
+                let item_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("item")
+                    .to_string();
+                self.set_notice(format!("Uploading '{item_name}' to {label}..."), false);
+                let in_browser = self.active_tab == Tab::Browser;
+                Task::perform(
+                    account_ops::upload_local_file(bin, path, dest_dir, is_local_mount),
+                    move |res| {
+                        if in_browser {
+                            Message::BrowserUploadFinished(res)
+                        } else {
+                            Message::DashUploadFinished(res)
+                        }
+                    },
+                )
             }
             Message::InstanceWakeup | Message::TrayEvent(TrayAction::ShowWindow) => {
                 if let Some(id) = self.main_window {
@@ -995,7 +1121,17 @@ impl App {
                 Task::none()
             }
             Message::OpenAccountFolder(id) => {
-                if let Some(acc) = self.accounts.iter().find(|a| a.id == id) {
+                if let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() {
+                    if !self.is_mount_ready(id) {
+                        self.set_notice(
+                            format!(
+                                "'{}' is not mounted yet. Mounting now so File Manager shows your live cloud files...",
+                                acc.display_name
+                            ),
+                            false,
+                        );
+                        return self.update(Message::MountAccount(id));
+                    }
                     if let Err(err) = platform::open_in_file_manager(&acc.mount_target) {
                         self.set_notice(err, true);
                     }
@@ -1005,9 +1141,14 @@ impl App {
             Message::VfsRefreshed { account_id, result } => {
                 match result {
                     Ok(()) => {
-                        self.set_notice("Refreshed cloud directory cache (VFS).", false);
-                        if self.selected_account_id == Some(account_id) {
-                            return self.update(Message::RefreshDashFiles);
+                        if self.selected_account_id == Some(account_id)
+                            && self.dash_inside_drive
+                            && !self.dash_current_path.is_empty()
+                        {
+                            return self.fetch_dash_files_task_internal(
+                                self.dash_current_path.clone(),
+                                false,
+                            );
                         }
                     }
                     Err(err) => self.set_notice(format!("VFS refresh failed: {err}"), true),
@@ -1068,7 +1209,10 @@ impl App {
                                 && self.selected_account_id == Some(account_id)
                                 && !self.dash_current_path.is_empty()
                             {
-                                tasks.push(self.fetch_dash_files_task(self.dash_current_path.clone()));
+                                tasks.push(self.fetch_dash_files_task_internal(
+                                    self.dash_current_path.clone(),
+                                    false,
+                                ));
                             }
                             return Task::batch(tasks);
                         }
@@ -1137,6 +1281,8 @@ impl App {
             Message::DashGoThisPc => {
                 self.active_tab = Tab::Home;
                 self.dash_inside_drive = false;
+                self.dash_current_path.clear();
+                self.dash_selected_file = None;
                 self.new_folder_draft = None;
                 self.local_disk_space = platform::local_disk_space("/");
                 let mut tasks = Vec::new();
@@ -1152,9 +1298,7 @@ impl App {
             }
             Message::OpenQuickAccessPath(path) => {
                 self.active_tab = Tab::Browser;
-                self.browser_request_id += 1;
-                let req_id = self.browser_request_id;
-                self.fetch_browser_task(path, req_id)
+                self.update(Message::NavigateTo(path))
             }
             Message::StartNewFolder => {
                 if self.active_tab == Tab::Home && self.dash_inside_drive {
@@ -1191,7 +1335,7 @@ impl App {
                         return Task::none();
                     }
                 };
-                let is_mounted = self.active_mounts.contains_key(&acc.id);
+                let is_mounted = self.is_mount_ready(acc.id);
                 let parent_dir = if !self.dash_current_path.is_empty() {
                     self.dash_current_path.clone()
                 } else if is_mounted {
@@ -1303,7 +1447,7 @@ impl App {
                 }
                 if let Some(parent) = browser::parent_path(&self.dash_current_path) {
                     if let Some(acc) = self.selected_account() {
-                        let min_root = if self.active_mounts.contains_key(&acc.id) {
+                        let min_root = if self.is_mount_ready(acc.id) {
                             acc.mount_target.clone()
                         } else {
                             format!("{}:", acc.remote_name)
@@ -1355,7 +1499,10 @@ impl App {
                     }
                 }
                 if self.dash_inside_drive && !self.dash_current_path.is_empty() {
-                    tasks.push(self.fetch_dash_files_task(self.dash_current_path.clone()));
+                    tasks.push(self.fetch_dash_files_task_internal(
+                        self.dash_current_path.clone(),
+                        false,
+                    ));
                 }
                 let all_remotes: Vec<String> = self
                     .accounts
@@ -1376,9 +1523,15 @@ impl App {
                     return Task::none();
                 }
                 self.dash_current_path = path;
-                self.dash_selected_file = None;
                 self.dash_files_state = match result {
-                    Ok(entries) => BrowserLoadState::Loaded(entries),
+                    Ok(entries) => {
+                        if let Some(sel) = &self.dash_selected_file {
+                            if !entries.iter().any(|e| &e.path == sel) {
+                                self.dash_selected_file = None;
+                            }
+                        }
+                        BrowserLoadState::Loaded(entries)
+                    }
                     Err(err) => {
                         if account_ops::is_auth_error_message(&err) {
                             if let Some(acc) = self.selected_account() {
@@ -1408,8 +1561,8 @@ impl App {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == account_id) else {
                     return Task::none();
                 };
-                let is_mounted = self.active_mounts.contains_key(&acc.id);
-                let dest_dir = if !self.dash_current_path.is_empty() {
+                let is_mounted = self.is_mount_ready(acc.id);
+                let dest_dir = if self.dash_inside_drive && !self.dash_current_path.is_empty() {
                     self.dash_current_path.clone()
                 } else if is_mounted {
                     acc.mount_target.clone()
@@ -2053,6 +2206,8 @@ impl App {
                 Task::none()
             }
             Message::NavigateTo(path) => {
+                let same_path = self.browser_loaded_path == path
+                    && matches!(self.browser_state, BrowserLoadState::Loaded(_));
                 self.browser_path = path.clone();
                 self.browser_target_path = path.clone();
                 self.browser_selected_path = None;
@@ -2060,11 +2215,11 @@ impl App {
                 self.browser_loading_branches.clear();
                 self.browser_request_id += 1;
                 if let Some(cached) = self.browser_cache.get(&path) {
-                    self.browser_loaded_path = path;
+                    self.browser_loaded_path = path.clone();
                     self.browser_state = BrowserLoadState::Loaded(cached.clone());
-                    return Task::none();
+                } else if !same_path {
+                    self.browser_state = BrowserLoadState::Loading;
                 }
-                self.browser_state = BrowserLoadState::Loading;
                 self.fetch_browser_task(path, self.browser_request_id)
             }
             Message::BrowserSelectPath(path) => {
@@ -2136,9 +2291,13 @@ impl App {
                 self.browser_selected_path = None;
                 self.browser_expanded_paths.clear();
                 self.browser_loading_branches.clear();
+                let already_loaded = matches!(self.browser_state, BrowserLoadState::Loaded(_))
+                    && self.browser_loaded_path == target;
                 self.browser_cache.remove(&target);
                 self.browser_request_id += 1;
-                self.browser_state = BrowserLoadState::Loading;
+                if !already_loaded {
+                    self.browser_state = BrowserLoadState::Loading;
+                }
                 self.fetch_browser_task(target, self.browser_request_id)
             }
             Message::ToggleShowHiddenFiles => {
@@ -2192,9 +2351,13 @@ impl App {
                 match res {
                     Ok(msg) => {
                         self.push_log("info", &msg, false);
+                        self.set_notice(msg, false);
                         return self.update(Message::RefreshBrowser);
                     }
-                    Err(err) => self.push_log("error", &err, false),
+                    Err(err) => {
+                        self.push_log("error", &err, false);
+                        self.set_notice(err, true);
+                    }
                 }
                 Task::none()
             }
@@ -2822,15 +2985,34 @@ impl App {
         .width(Length::Fill)
         .style(theme::statusbar_surface);
 
-        let right_col = column![
-            top_bar,
-            h_divider(),
-            center,
-            h_divider(),
-            status_bar,
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let mut right_items = column![top_bar, h_divider()].width(Length::Fill).height(Length::Fill);
+        if self.drag_hover_active {
+            let drop_label = self
+                .resolve_drop_upload_target()
+                .map(|(_, _, label)| format!("Release to upload files or folders to {label}"))
+                .unwrap_or_else(|| "Add a cloud account first to upload dropped files.".to_string());
+            right_items = right_items.push(
+                container(
+                    row![
+                        theme::icon_svg(theme::UPLOAD_SVG, 16.0, c.accent_text),
+                        text(drop_label).size(13).color(c.accent_text),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([12, 20])
+                .style(theme::colored_badge_style(
+                    c.accent_soft,
+                    c.accent_primary,
+                    c.accent_text,
+                )),
+            );
+        }
+        let right_col = right_items
+            .push(center)
+            .push(h_divider())
+            .push(status_bar);
 
         row![sidebar::view(self), v_divider(), right_col]
             .width(Length::Fill)
@@ -3115,7 +3297,7 @@ impl App {
         let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() else {
             return Task::none();
         };
-        let is_mounted = self.active_mounts.contains_key(&id);
+        let is_mounted = self.is_mount_ready(id);
         let root_path = if is_mounted {
             acc.mount_target.clone()
         } else {
@@ -3141,6 +3323,19 @@ impl App {
     }
 
     fn fetch_dash_files_task(&mut self, path: String) -> Task<Message> {
+        let show_loading = should_show_loading_on_refresh(
+            &self.dash_current_path,
+            &path,
+            matches!(self.dash_files_state, BrowserLoadState::Loaded(_)),
+        );
+        self.fetch_dash_files_task_internal(path, show_loading)
+    }
+
+    fn fetch_dash_files_task_internal(
+        &mut self,
+        path: String,
+        show_loading: bool,
+    ) -> Task<Message> {
         let bin = match self.resolve_engine() {
             Ok(b) => b,
             Err(err) => {
@@ -3151,7 +3346,9 @@ impl App {
         self.dash_request_id += 1;
         let req_id = self.dash_request_id;
         self.dash_current_path = path.clone();
-        self.dash_files_state = BrowserLoadState::Loading;
+        if show_loading {
+            self.dash_files_state = BrowserLoadState::Loading;
+        }
         Task::perform(
             async move {
                 let res = browser::list_path(bin, path.clone())
@@ -3468,3 +3665,24 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+
+/// Returns true only when navigating to a new folder or when no entries are currently loaded (prevents list flicker).
+pub(crate) fn should_show_loading_on_refresh(
+    current_path: &str,
+    target_path: &str,
+    already_loaded: bool,
+) -> bool {
+    !already_loaded || current_path != target_path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_show_loading_on_refresh;
+
+    #[test]
+    fn same_path_refresh_keeps_loaded_list_visible_without_flicker() {
+        assert!(!should_show_loading_on_refresh("/mnt/drive/a", "/mnt/drive/a", true));
+        assert!(should_show_loading_on_refresh("/mnt/drive/a", "/mnt/drive/b", true));
+        assert!(should_show_loading_on_refresh("/mnt/drive/a", "/mnt/drive/a", false));
+    }
+}

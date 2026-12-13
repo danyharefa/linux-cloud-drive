@@ -366,12 +366,16 @@ pub fn open_in_file_manager(path: &str) -> Result<(), String> {
     } else {
         cmd.args(["--", trimmed]);
     }
-    cmd.stdin(Stdio::null())
+    let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open file manager: {e}"))
+        .map_err(|e| format!("Failed to open file manager: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Finds an installed desktop web browser binary directly (preferring `/snap/bin/chromium` on Ubuntu).
@@ -400,14 +404,17 @@ pub fn open_browser_url(url: &str) -> Result<(), String> {
     let opener = resolve_browser_binary()
         .or_else(|| which::which("xdg-open").ok())
         .ok_or_else(|| "No web browser (chromium, firefox, or xdg-open) found in PATH.".to_string())?;
-    std::process::Command::new(opener)
+    let mut child = std::process::Command::new(opener)
         .arg(url.trim())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open browser: {e}"))
+        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn gtk_bookmarks_path() -> Option<PathBuf> {

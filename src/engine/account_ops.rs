@@ -784,22 +784,80 @@ pub async fn delete_remote(bin: PathBuf, remote_name: String) -> Result<(), Stri
     Ok(())
 }
 
-/// Uploads a local file into a mounted folder (realtime VFS) or directly to an engine remote path.
+fn copy_dir_recursive_sync(src: &std::path::Path, dst: &std::path::Path) -> Result<usize, String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed to create folder '{}': {e}", dst.display()))?;
+    let mut count = 0usize;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("Failed to read folder '{}': {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to inspect folder entry: {e}"))?;
+        let src_child = entry.path();
+        let dst_child = dst.join(entry.file_name());
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("Failed to read entry type: {e}"))?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            count += copy_dir_recursive_sync(&src_child, &dst_child)?;
+        } else if ft.is_file() {
+            std::fs::copy(&src_child, &dst_child)
+                .map_err(|e| format!("Failed to copy '{}': {e}", src_child.display()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Uploads a local file or folder into a mounted folder (realtime VFS) or directly to a cloud remote path.
 pub async fn upload_local_file(
     bin: PathBuf,
-    local_file: PathBuf,
+    local_path: PathBuf,
     dest_dir: String,
     is_mounted_local_dir: bool,
 ) -> Result<String, String> {
-    let file_name = local_file
+    let file_name = local_path
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| "Selected file has no valid filename.".to_string())?
+        .ok_or_else(|| "Selected item has no valid filename.".to_string())?
         .to_string();
+    let meta = tokio::fs::metadata(&local_path)
+        .await
+        .map_err(|e| format!("Cannot read '{}': {e}", local_path.display()))?;
+    let is_dir = meta.is_dir();
 
     if is_mounted_local_dir {
-        let target_path = PathBuf::from(&dest_dir).join(&file_name);
-        tokio::fs::copy(&local_file, &target_path)
+        let dest_root = PathBuf::from(&dest_dir);
+        let target_path = dest_root.join(&file_name);
+        if let (Ok(canon_src), Ok(canon_dst_root)) = (
+            std::fs::canonicalize(&local_path),
+            std::fs::canonicalize(&dest_root),
+        ) {
+            let canon_target = canon_dst_root.join(&file_name);
+            if canon_src == canon_target {
+                return Err(format!("'{file_name}' is already in this folder."));
+            }
+            if is_dir && canon_dst_root.starts_with(&canon_src) {
+                return Err(format!(
+                    "Cannot copy folder '{file_name}' into itself or its own subfolder."
+                ));
+            }
+        }
+        if is_dir {
+            let src_clone = local_path.clone();
+            let dst_clone = target_path.clone();
+            let copied = tokio::task::spawn_blocking(move || {
+                copy_dir_recursive_sync(&src_clone, &dst_clone)
+            })
+            .await
+            .map_err(|e| format!("Folder copy task failed: {e}"))??;
+            return Ok(format!(
+                "Saved folder '{file_name}' ({copied} file(s)) to mounted drive (syncing to cloud)."
+            ));
+        }
+        tokio::fs::copy(&local_path, &target_path)
             .await
             .map_err(|e| format!("Failed to write into mounted folder: {e}"))?;
         return Ok(format!(
@@ -813,11 +871,12 @@ pub async fn upload_local_file(
         format!("{dest_dir}/{file_name}")
     };
 
+    let subcmd = if is_dir { "copy" } else { "copyto" };
     let mut cmd = Command::new(bin);
     cmd.args([
-        "copyto",
+        subcmd,
         "--",
-        local_file.to_string_lossy().as_ref(),
+        local_path.to_string_lossy().as_ref(),
         &remote_dest,
     ])
     .stdin(Stdio::null())
@@ -829,7 +888,7 @@ pub async fn upload_local_file(
     let output = tokio::time::timeout(Duration::from_secs(300), cmd.output())
         .await
         .map_err(|_| "Upload timed out after 5 minutes.".to_string())?
-        .map_err(|e| format!("Failed to upload file: {e}"))?;
+        .map_err(|e| format!("Failed to upload item: {e}"))?;
 
     if !output.status.success() {
         return Err(security::redact_secrets(
@@ -939,6 +998,61 @@ pub async fn create_remote_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn upload_local_file_copies_file_and_folder_and_blocks_self_copy() {
+        let base = std::env::temp_dir().join(format!("lcd-upload-test-{}", uuid::Uuid::new_v4()));
+        let src_dir = base.join("src_folder");
+        let dst_dir = base.join("mount_root");
+        std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let single_file = base.join("hello.txt");
+        std::fs::write(&single_file, b"hello").unwrap();
+        std::fs::write(src_dir.join("nested").join("doc.txt"), b"nested").unwrap();
+
+        let dummy_bin = PathBuf::from("nonexistent");
+        let res_file = upload_local_file(
+            dummy_bin.clone(),
+            single_file,
+            dst_dir.to_string_lossy().into_owned(),
+            true,
+        )
+        .await
+        .expect("single file copy into mounted dir should succeed");
+        assert!(res_file.contains("hello.txt"));
+        assert!(dst_dir.join("hello.txt").is_file());
+
+        let res_self = upload_local_file(
+            dummy_bin.clone(),
+            dst_dir.join("hello.txt"),
+            dst_dir.to_string_lossy().into_owned(),
+            true,
+        )
+        .await;
+        assert!(res_self.is_err(), "copying a file onto itself must fail cleanly");
+
+        let res_dir = upload_local_file(
+            dummy_bin.clone(),
+            src_dir.clone(),
+            dst_dir.to_string_lossy().into_owned(),
+            true,
+        )
+        .await
+        .expect("folder copy into mounted dir should succeed");
+        assert!(res_dir.contains("src_folder"));
+        assert!(dst_dir.join("src_folder").join("nested").join("doc.txt").is_file());
+
+        let res_cycle = upload_local_file(
+            dummy_bin,
+            src_dir.clone(),
+            src_dir.join("nested").to_string_lossy().into_owned(),
+            true,
+        )
+        .await;
+        assert!(res_cycle.is_err(), "copying folder into its own subfolder must fail");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn parses_listremotes_long_output() {

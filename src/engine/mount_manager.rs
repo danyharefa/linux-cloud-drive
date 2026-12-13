@@ -437,13 +437,17 @@ pub async fn run_mount(
         let _ = platform::recover_stale_or_orphan_mount(&account.mount_target).await;
     }
 
-    if settings.sync_file_manager_bookmarks {
-        let label = format!(
-            "{} ({})",
-            account.display_name,
-            account.provider.folder_group_name()
-        );
-        platform::sync_file_manager_bookmark(&account.mount_target, &label, false).await;
+    let label = format!(
+        "{} ({})",
+        account.display_name,
+        account.provider.folder_group_name()
+    );
+    platform::sync_file_manager_bookmark(&account.mount_target, &label, false).await;
+    // Remove the empty mountpoint folder only if unmounted & empty (`remove_dir` never deletes non-empty dirs).
+    if !security::is_windows_drive_letter(&account.mount_target)
+        && !platform::is_mount_healthy(&account.mount_target)
+    {
+        let _ = tokio::fs::remove_dir(account.mount_target.trim()).await;
     }
 
     let _ = forwarder.await;
