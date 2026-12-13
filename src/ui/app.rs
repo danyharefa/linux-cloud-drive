@@ -18,8 +18,8 @@ use crate::ui::{
     sidebar, theme,
 };
 use chrono::{DateTime, Local, Utc};
-use iced::widget::{button, column, container, row, text, text_input, Space};
-use iced::{window, Alignment, Element, Length, Subscription, Task, Theme};
+use iced::widget::{button, column, container, mouse_area, row, stack, text, text_input, Space};
+use iced::{window, Alignment, Element, Length, Padding, Point, Size, Subscription, Task, Theme};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -104,11 +104,56 @@ pub struct AddAccountModal {
     pub pending_account: Option<CloudAccount>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileClipboardOp {
+    Copy,
+    Cut,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileClipboardItem {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub op: FileClipboardOp,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuItem {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub item: Option<ContextMenuItem>,
+    pub dest_dir: String,
+    pub in_browser: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenameItemDraft {
+    pub path: String,
+    pub original_name: String,
+    pub is_dir: bool,
+    pub draft: String,
+    pub in_browser: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     DeleteAccount {
         account_id: Uuid,
         remote_name: String,
+    },
+    DeleteItem {
+        path: String,
+        name: String,
+        is_dir: bool,
+        in_browser: bool,
     },
 }
 
@@ -150,6 +195,11 @@ pub struct App {
     pub search_input_id: text_input::Id,
     pub status_notice: Option<StatusNotice>,
     pub drag_hover_active: bool,
+    pub cursor_pos: Point,
+    pub window_size: Size,
+    pub file_clipboard: Option<FileClipboardItem>,
+    pub context_menu: Option<ContextMenuState>,
+    pub rename_item_draft: Option<RenameItemDraft>,
     pub dash_inside_drive: bool,
     pub compact_drive_cards: bool,
     pub local_disk_space: Option<LocalDiskSpace>,
@@ -224,6 +274,66 @@ pub enum Message {
     WindowFileHovered,
     WindowFileDropped(PathBuf),
     WindowFilesHoveredLeft,
+    CursorMoved(Point),
+    WindowResized(Size),
+    OpenFileContextMenu {
+        path: String,
+        name: String,
+        is_dir: bool,
+        dest_dir: String,
+        in_browser: bool,
+    },
+    OpenFolderContextMenu {
+        dest_dir: String,
+        in_browser: bool,
+    },
+    CloseContextMenu,
+    FileCopy {
+        path: String,
+        name: String,
+        is_dir: bool,
+    },
+    FileCut {
+        path: String,
+        name: String,
+        is_dir: bool,
+    },
+    FilePaste {
+        dest_dir: String,
+        in_browser: bool,
+    },
+    FilePasteFinished {
+        result: Result<String, String>,
+        in_browser: bool,
+        was_cut: bool,
+    },
+    StartRenameItem {
+        path: String,
+        name: String,
+        is_dir: bool,
+        in_browser: bool,
+    },
+    RenameItemDraftChanged(String),
+    CancelRenameItem,
+    SubmitRenameItem,
+    FileRenameFinished {
+        result: Result<String, String>,
+        in_browser: bool,
+    },
+    RequestDeleteItem {
+        path: String,
+        name: String,
+        is_dir: bool,
+        in_browser: bool,
+    },
+    FileDeleteFinished {
+        result: Result<String, String>,
+        in_browser: bool,
+    },
+    CutSelectedShortcut,
+    PasteSelectedShortcut,
+    RenameSelectedShortcut,
+    DeleteSelectedShortcut,
     InstanceWakeup,
     TrayEvent(TrayAction),
     SelectTab(Tab),
@@ -471,6 +581,11 @@ impl App {
             search_input_id: text_input::Id::new("explorer-search-input"),
             status_notice: initial_notice,
             drag_hover_active: false,
+            cursor_pos: Point::new(260.0, 180.0),
+            window_size: Size::new(1320.0, 820.0),
+            file_clipboard: None,
+            context_menu: None,
+            rename_item_draft: None,
             dash_inside_drive: false,
             compact_drive_cards: false,
             local_disk_space: platform::local_disk_space("/"),
@@ -658,6 +773,40 @@ impl App {
             {
                 Some(Message::CopySelectedShortcut)
             }
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Character(c),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored
+                && modifiers.command()
+                && c.eq_ignore_ascii_case("x") =>
+            {
+                Some(Message::CutSelectedShortcut)
+            }
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Character(c),
+                modifiers,
+                ..
+            }) if status == iced::event::Status::Ignored
+                && modifiers.command()
+                && c.eq_ignore_ascii_case("v") =>
+            {
+                Some(Message::PasteSelectedShortcut)
+            }
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F2),
+                ..
+            }) if status == iced::event::Status::Ignored => Some(Message::RenameSelectedShortcut),
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete),
+                ..
+            }) if status == iced::event::Status::Ignored => Some(Message::DeleteSelectedShortcut),
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                Some(Message::CursorMoved(position))
+            }
+            iced::Event::Window(iced::window::Event::Resized(size)) => {
+                Some(Message::WindowResized(size))
+            }
             iced::Event::Window(iced::window::Event::FileHovered(_)) => {
                 Some(Message::WindowFileHovered)
             }
@@ -684,6 +833,66 @@ impl App {
     /// True only when a drive's mount subprocess has verified FUSE + loopback RC readiness.
     pub fn is_mount_ready(&self, id: Uuid) -> bool {
         self.active_mounts.get(&id).is_some_and(|h| h.ready)
+    }
+
+    pub fn protected_delete_roots(&self) -> Vec<String> {
+        let mut roots = vec![self.settings.mount_root.clone()];
+        for acc in &self.accounts {
+            roots.push(acc.mount_target.clone());
+        }
+        roots
+    }
+
+    fn selected_file_entry_for_shortcuts(&self) -> Option<(String, String, bool, bool)> {
+        if self.active_tab == Tab::Home && self.dash_inside_drive {
+            let sel = self.dash_selected_file.as_ref()?;
+            if let BrowserLoadState::Loaded(entries) = &self.dash_files_state {
+                if let Some(e) = entries.iter().find(|e| &e.path == sel) {
+                    return Some((e.path.clone(), e.name.clone(), e.is_dir, false));
+                }
+            }
+        } else if self.active_tab == Tab::Browser {
+            let sel = self.browser_selected_path.as_ref()?;
+            let name = sel
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\', ':'])
+                .next()
+                .unwrap_or(sel)
+                .to_string();
+            let mut is_dir = false;
+            if let BrowserLoadState::Loaded(entries) = &self.browser_state {
+                if let Some(e) = entries
+                    .iter()
+                    .find(|e| browser::join_path(&self.browser_loaded_path, &e.name) == *sel)
+                {
+                    is_dir = e.is_dir;
+                }
+            }
+            if !is_dir {
+                for (parent, entries) in &self.browser_cache {
+                    if let Some(e) = entries
+                        .iter()
+                        .find(|e| browser::join_path(parent, &e.name) == *sel)
+                    {
+                        is_dir = e.is_dir;
+                        break;
+                    }
+                }
+            }
+            return Some((sel.clone(), name, is_dir, true));
+        }
+        None
+    }
+
+    fn active_paste_destination(&self) -> Option<(String, bool)> {
+        if self.active_tab == Tab::Home && self.dash_inside_drive && !self.dash_current_path.is_empty()
+        {
+            Some((self.dash_current_path.clone(), false))
+        } else if self.active_tab == Tab::Browser && !self.browser_loaded_path.is_empty() {
+            Some((self.browser_loaded_path.clone(), true))
+        } else {
+            None
+        }
     }
 
     /// Resolves the target destination `(dest_path, is_local_mounted, friendly_label)` for drag-and-drop uploads.
@@ -804,6 +1013,299 @@ impl App {
                     },
                 )
             }
+            Message::CursorMoved(pos) => {
+                self.cursor_pos = pos;
+                Task::none()
+            }
+            Message::WindowResized(size) => {
+                self.window_size = size;
+                self.context_menu = None;
+                Task::none()
+            }
+            Message::OpenFileContextMenu {
+                path,
+                name,
+                is_dir,
+                dest_dir,
+                in_browser,
+            } => {
+                if in_browser {
+                    self.browser_selected_path = Some(path.clone());
+                } else {
+                    self.dash_selected_file = Some(path.clone());
+                }
+                self.context_menu = Some(ContextMenuState {
+                    x: self.cursor_pos.x,
+                    y: self.cursor_pos.y,
+                    item: Some(ContextMenuItem { path, name, is_dir }),
+                    dest_dir,
+                    in_browser,
+                });
+                Task::none()
+            }
+            Message::OpenFolderContextMenu {
+                dest_dir,
+                in_browser,
+            } => {
+                if dest_dir.trim().is_empty() {
+                    return Task::none();
+                }
+                self.context_menu = Some(ContextMenuState {
+                    x: self.cursor_pos.x,
+                    y: self.cursor_pos.y,
+                    item: None,
+                    dest_dir,
+                    in_browser,
+                });
+                Task::none()
+            }
+            Message::CloseContextMenu => {
+                self.context_menu = None;
+                Task::none()
+            }
+            Message::FileCopy { path, name, is_dir } => {
+                self.context_menu = None;
+                self.file_clipboard = Some(FileClipboardItem {
+                    path,
+                    name: name.clone(),
+                    is_dir,
+                    op: FileClipboardOp::Copy,
+                });
+                self.set_notice(format!("Copied '{name}'. Right-click or press Ctrl+V to paste."), false);
+                Task::none()
+            }
+            Message::FileCut { path, name, is_dir } => {
+                self.context_menu = None;
+                self.file_clipboard = Some(FileClipboardItem {
+                    path,
+                    name: name.clone(),
+                    is_dir,
+                    op: FileClipboardOp::Cut,
+                });
+                self.set_notice(format!("Cut '{name}'. Right-click destination or press Ctrl+V to move."), false);
+                Task::none()
+            }
+            Message::FilePaste {
+                dest_dir,
+                in_browser,
+            } => {
+                self.context_menu = None;
+                let Some(clip) = self.file_clipboard.clone() else {
+                    self.set_notice("Clipboard is empty. Copy or Cut a file first.", false);
+                    return Task::none();
+                };
+                let bin = match self.resolve_engine() {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.set_notice(err, true);
+                        return Task::none();
+                    }
+                };
+                let was_cut = clip.op == FileClipboardOp::Cut;
+                let verb = if was_cut { "Moving" } else { "Copying" };
+                self.set_notice(format!("{verb} '{}'...", clip.name), false);
+                Task::perform(
+                    account_ops::paste_item(
+                        bin,
+                        clip.path,
+                        clip.name,
+                        clip.is_dir,
+                        dest_dir,
+                        was_cut,
+                    ),
+                    move |result| Message::FilePasteFinished {
+                        result,
+                        in_browser,
+                        was_cut,
+                    },
+                )
+            }
+            Message::FilePasteFinished {
+                result,
+                in_browser,
+                was_cut,
+            } => match result {
+                Ok(msg) => {
+                    if was_cut {
+                        self.file_clipboard = None;
+                    }
+                    self.push_log("info", &msg, false);
+                    self.set_notice(msg, false);
+                    if in_browser {
+                        self.update(Message::RefreshBrowser)
+                    } else {
+                        self.update(Message::RefreshDashFiles)
+                    }
+                }
+                Err(err) => {
+                    self.push_log("error", &err, false);
+                    self.set_notice(err, true);
+                    Task::none()
+                }
+            },
+            Message::StartRenameItem {
+                path,
+                name,
+                is_dir,
+                in_browser,
+            } => {
+                self.context_menu = None;
+                self.new_folder_draft = None;
+                self.rename_item_draft = Some(RenameItemDraft {
+                    path,
+                    original_name: name.clone(),
+                    is_dir,
+                    draft: name,
+                    in_browser,
+                });
+                Task::none()
+            }
+            Message::RenameItemDraftChanged(val) => {
+                if let Some(r) = &mut self.rename_item_draft {
+                    r.draft = val;
+                }
+                Task::none()
+            }
+            Message::CancelRenameItem => {
+                self.rename_item_draft = None;
+                Task::none()
+            }
+            Message::SubmitRenameItem => {
+                let Some(draft) = self.rename_item_draft.take() else {
+                    return Task::none();
+                };
+                let bin = match self.resolve_engine() {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.set_notice(err, true);
+                        return Task::none();
+                    }
+                };
+                let in_browser = draft.in_browser;
+                self.set_notice(format!("Renaming '{}'...", draft.original_name), false);
+                Task::perform(
+                    account_ops::rename_item(bin, draft.path, draft.draft, draft.is_dir),
+                    move |result| Message::FileRenameFinished { result, in_browser },
+                )
+            }
+            Message::FileRenameFinished { result, in_browser } => match result {
+                Ok(msg) => {
+                    self.push_log("info", &msg, false);
+                    self.set_notice(msg, false);
+                    if in_browser {
+                        self.update(Message::RefreshBrowser)
+                    } else {
+                        self.update(Message::RefreshDashFiles)
+                    }
+                }
+                Err(err) => {
+                    self.push_log("error", &err, false);
+                    self.set_notice(err, true);
+                    Task::none()
+                }
+            },
+            Message::RequestDeleteItem {
+                path,
+                name,
+                is_dir,
+                in_browser,
+            } => {
+                self.context_menu = None;
+                if let Err(err) = account_ops::validate_deletable_path(&path, &self.protected_delete_roots()) {
+                    self.set_notice(err, true);
+                    return Task::none();
+                }
+                let kind = if is_dir { "folder" } else { "file" };
+                self.confirm_modal = Some(ConfirmModal {
+                    title: format!("Delete {kind} '{name}'?"),
+                    summary: format!("Target path: {path}"),
+                    awareness_text: format!(
+                        "I understand this will delete this {kind} and sync the deletion to cloud storage if mounted."
+                    ),
+                    proceed_label: format!("Delete {kind}"),
+                    acknowledged: false,
+                    action: ConfirmAction::DeleteItem {
+                        path,
+                        name,
+                        is_dir,
+                        in_browser,
+                    },
+                });
+                Task::none()
+            }
+            Message::FileDeleteFinished { result, in_browser } => match result {
+                Ok(msg) => {
+                    self.push_log("info", &msg, false);
+                    self.set_notice(msg, false);
+                    if in_browser {
+                        self.browser_selected_path = None;
+                        self.update(Message::RefreshBrowser)
+                    } else {
+                        self.dash_selected_file = None;
+                        self.update(Message::RefreshDashFiles)
+                    }
+                }
+                Err(err) => {
+                    self.push_log("error", &err, false);
+                    self.set_notice(err, true);
+                    Task::none()
+                }
+            },
+            Message::CutSelectedShortcut => {
+                if self.add_account_modal.is_some() || self.confirm_modal.is_some() {
+                    return Task::none();
+                }
+                if let Some((path, name, is_dir, _)) = self.selected_file_entry_for_shortcuts() {
+                    return self.update(Message::FileCut { path, name, is_dir });
+                }
+                Task::none()
+            }
+            Message::PasteSelectedShortcut => {
+                if self.add_account_modal.is_some() || self.confirm_modal.is_some() {
+                    return Task::none();
+                }
+                if let Some((dest_dir, in_browser)) = self.active_paste_destination() {
+                    if self.file_clipboard.is_some() {
+                        return self.update(Message::FilePaste {
+                            dest_dir,
+                            in_browser,
+                        });
+                    }
+                }
+                Task::none()
+            }
+            Message::RenameSelectedShortcut => {
+                if self.add_account_modal.is_some() || self.confirm_modal.is_some() {
+                    return Task::none();
+                }
+                if let Some((path, name, is_dir, in_browser)) =
+                    self.selected_file_entry_for_shortcuts()
+                {
+                    return self.update(Message::StartRenameItem {
+                        path,
+                        name,
+                        is_dir,
+                        in_browser,
+                    });
+                }
+                Task::none()
+            }
+            Message::DeleteSelectedShortcut => {
+                if self.add_account_modal.is_some() || self.confirm_modal.is_some() {
+                    return Task::none();
+                }
+                if let Some((path, name, is_dir, in_browser)) =
+                    self.selected_file_entry_for_shortcuts()
+                {
+                    return self.update(Message::RequestDeleteItem {
+                        path,
+                        name,
+                        is_dir,
+                        in_browser,
+                    });
+                }
+                Task::none()
+            }
             Message::InstanceWakeup | Message::TrayEvent(TrayAction::ShowWindow) => {
                 if let Some(id) = self.main_window {
                     window::gain_focus(id)
@@ -816,6 +1318,7 @@ impl App {
             Message::TrayEvent(TrayAction::MountAll) => self.update(Message::MountAll),
             Message::TrayEvent(TrayAction::Quit) => self.request_graceful_exit(),
             Message::SelectTab(tab) => {
+                self.context_menu = None;
                 self.active_tab = tab;
                 self.log_shift_held = false;
                 Task::none()
@@ -896,6 +1399,14 @@ impl App {
                 _ => Task::none(),
             },
             Message::HandleEscape => {
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                    return Task::none();
+                }
+                if self.rename_item_draft.is_some() {
+                    self.rename_item_draft = None;
+                    return Task::none();
+                }
                 if self.add_account_modal.is_some() {
                     return self.update(Message::CancelAddAccountModal);
                 }
@@ -920,6 +1431,12 @@ impl App {
                 Task::none()
             }
             Message::CopySelectedShortcut => {
+                if self.active_tab != Tab::Monitor {
+                    if let Some((path, name, is_dir, _)) = self.selected_file_entry_for_shortcuts()
+                    {
+                        return self.update(Message::FileCopy { path, name, is_dir });
+                    }
+                }
                 if self.selected_log_ids.is_empty() {
                     return Task::none();
                 }
@@ -936,6 +1453,7 @@ impl App {
                 Task::none()
             }
             Message::CopyTextToClipboard(val) => {
+                self.context_menu = None;
                 self.set_notice("Copied URL to clipboard.", false);
                 iced::clipboard::write(val)
             }
@@ -1279,6 +1797,8 @@ impl App {
                 self.load_dashboard_for_account(id)
             }
             Message::DashGoThisPc => {
+                self.context_menu = None;
+                self.rename_item_draft = None;
                 self.active_tab = Tab::Home;
                 self.dash_inside_drive = false;
                 self.dash_current_path.clear();
@@ -1437,6 +1957,8 @@ impl App {
                 Task::none()
             }
             Message::DashNavigateTo(path) => {
+                self.context_menu = None;
+                self.rename_item_draft = None;
                 self.dash_inside_drive = true;
                 self.push_dash_history(path.clone());
                 self.fetch_dash_files_task(path)
@@ -2206,6 +2728,8 @@ impl App {
                 Task::none()
             }
             Message::NavigateTo(path) => {
+                self.context_menu = None;
+                self.rename_item_draft = None;
                 let same_path = self.browser_loaded_path == path
                     && matches!(self.browser_state, BrowserLoadState::Loaded(_));
                 self.browser_path = path.clone();
@@ -2398,6 +2922,26 @@ impl App {
                                 remote_name,
                                 result,
                             },
+                        )
+                    }
+                    ConfirmAction::DeleteItem {
+                        path,
+                        name,
+                        is_dir,
+                        in_browser,
+                    } => {
+                        let bin = match self.resolve_engine() {
+                            Ok(b) => b,
+                            Err(err) => {
+                                self.set_notice(err, true);
+                                return Task::none();
+                            }
+                        };
+                        let protected = self.protected_delete_roots();
+                        self.set_notice(format!("Deleting '{name}'..."), false);
+                        Task::perform(
+                            account_ops::delete_item(bin, path, is_dir, protected),
+                            move |result| Message::FileDeleteFinished { result, in_browser },
                         )
                     }
                 }
@@ -3014,10 +3558,198 @@ impl App {
             .push(h_divider())
             .push(status_bar);
 
-        row![sidebar::view(self), v_divider(), right_col]
+        let base_ui: Element<'_, Message> = row![sidebar::view(self), v_divider(), right_col]
             .width(Length::Fill)
             .height(Length::Fill)
-            .into()
+            .into();
+
+        if let Some(menu) = &self.context_menu {
+            let menu_w = 216.0_f32;
+            let menu_h = if menu.item.is_some() { 310.0_f32 } else { 170.0_f32 };
+            let clamped_x = menu
+                .x
+                .clamp(8.0, (self.window_size.width - menu_w - 8.0).max(8.0));
+            let clamped_y = menu
+                .y
+                .clamp(8.0, (self.window_size.height - menu_h - 8.0).max(8.0));
+
+            let menu_btn = |label: &'static str,
+                            shortcut: &'static str,
+                            danger: bool,
+                            msg: Option<Message>| {
+                button(
+                    row![
+                        text(label).size(12).width(Length::Fill),
+                        text(shortcut).size(10).color(c.text_muted),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([7, 12])
+                .style(theme::context_menu_item_button(danger))
+                .on_press_maybe(msg)
+            };
+
+            let mut items = column![].spacing(2).width(Length::Fill);
+            let has_clip = self.file_clipboard.is_some();
+
+            if let Some(item) = &menu.item {
+                if item.is_dir {
+                    let open_msg = if menu.in_browser {
+                        Message::NavigateTo(item.path.clone())
+                    } else {
+                        Message::DashNavigateTo(item.path.clone())
+                    };
+                    items = items.push(menu_btn("Open Folder", "Enter", false, Some(open_msg)));
+                } else {
+                    items = items.push(menu_btn(
+                        "Download...",
+                        "",
+                        false,
+                        Some(Message::DashDownloadFile {
+                            entry_path: item.path.clone(),
+                        }),
+                    ));
+                }
+
+                items = items.push(h_divider());
+                items = items.push(menu_btn(
+                    "Copy",
+                    "Ctrl+C",
+                    false,
+                    Some(Message::FileCopy {
+                        path: item.path.clone(),
+                        name: item.name.clone(),
+                        is_dir: item.is_dir,
+                    }),
+                ));
+                items = items.push(menu_btn(
+                    "Cut",
+                    "Ctrl+X",
+                    false,
+                    Some(Message::FileCut {
+                        path: item.path.clone(),
+                        name: item.name.clone(),
+                        is_dir: item.is_dir,
+                    }),
+                ));
+                let paste_dest = if item.is_dir {
+                    item.path.clone()
+                } else {
+                    menu.dest_dir.clone()
+                };
+                items = items.push(menu_btn(
+                    if item.is_dir { "Paste Into Folder" } else { "Paste" },
+                    "Ctrl+V",
+                    false,
+                    has_clip.then_some(Message::FilePaste {
+                        dest_dir: paste_dest,
+                        in_browser: menu.in_browser,
+                    }),
+                ));
+                items = items.push(h_divider());
+                items = items.push(menu_btn(
+                    "Rename",
+                    "F2",
+                    false,
+                    Some(Message::StartRenameItem {
+                        path: item.path.clone(),
+                        name: item.name.clone(),
+                        is_dir: item.is_dir,
+                        in_browser: menu.in_browser,
+                    }),
+                ));
+                items = items.push(menu_btn(
+                    "Copy Path",
+                    "",
+                    false,
+                    Some(Message::CopyTextToClipboard(item.path.clone())),
+                ));
+                items = items.push(h_divider());
+                items = items.push(menu_btn(
+                    "Delete",
+                    "Del",
+                    true,
+                    Some(Message::RequestDeleteItem {
+                        path: item.path.clone(),
+                        name: item.name.clone(),
+                        is_dir: item.is_dir,
+                        in_browser: menu.in_browser,
+                    }),
+                ));
+            } else {
+                items = items.push(menu_btn(
+                    "Paste",
+                    "Ctrl+V",
+                    false,
+                    has_clip.then_some(Message::FilePaste {
+                        dest_dir: menu.dest_dir.clone(),
+                        in_browser: menu.in_browser,
+                    }),
+                ));
+                if !menu.in_browser {
+                    items = items.push(menu_btn(
+                        "New Folder",
+                        "",
+                        false,
+                        Some(Message::StartNewFolder),
+                    ));
+                    if let Some(acc) = self.selected_account() {
+                        items = items.push(menu_btn(
+                            "Upload File...",
+                            "",
+                            false,
+                            Some(Message::DashUploadFile(acc.id)),
+                        ));
+                    }
+                } else {
+                    items = items.push(menu_btn(
+                        "Upload Here...",
+                        "",
+                        false,
+                        Some(Message::BrowserUploadHere(menu.dest_dir.clone())),
+                    ));
+                }
+                items = items.push(h_divider());
+                items = items.push(menu_btn(
+                    "Refresh",
+                    "F5",
+                    false,
+                    Some(if menu.in_browser {
+                        Message::RefreshBrowser
+                    } else {
+                        Message::RefreshDashFiles
+                    }),
+                ));
+            }
+
+            let card = container(items)
+                .width(Length::Fixed(menu_w))
+                .padding(6)
+                .style(theme::context_menu_card_style);
+
+            let dismiss_layer = mouse_area(Space::new(Length::Fill, Length::Fill))
+                .on_press(Message::CloseContextMenu)
+                .on_right_press(Message::CloseContextMenu);
+
+            let positioned_menu = container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: clamped_y,
+                    left: clamped_x,
+                    right: 0.0,
+                    bottom: 0.0,
+                });
+
+            return stack![base_ui, dismiss_layer, positioned_menu]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
+        base_ui
     }
 
     fn set_notice(&mut self, msg: impl Into<String>, is_error: bool) {

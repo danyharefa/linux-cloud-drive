@@ -5,7 +5,7 @@ use crate::ui::app::{
 };
 use crate::ui::browser_view::format_mod_time;
 use crate::ui::{sync_chart, theme};
-use iced::widget::{button, column, container, row, scrollable, text, text_input, toggler, Space};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input, toggler, Space};
 use iced::{Alignment, Element, Length};
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -803,6 +803,23 @@ fn drive_files_view(app: &App) -> Element<'_, Message> {
                 .on_press(Message::DashUploadFile(acc.id)),
             );
 
+        if let Some(clip) = &app.file_clipboard {
+            let verb = if clip.op == crate::ui::app::FileClipboardOp::Cut {
+                "Move"
+            } else {
+                "Paste"
+            };
+            nav_row = nav_row.push(
+                button(text(format!("{verb} '{}'", clip.name)).size(12))
+                    .padding([6, 10])
+                    .style(theme::button_secondary)
+                    .on_press(Message::FilePaste {
+                        dest_dir: app.dash_current_path.clone(),
+                        in_browser: false,
+                    }),
+            );
+        }
+
         if let Some(sel) = &app.dash_selected_file {
             nav_row = nav_row.push(
                 button(
@@ -852,6 +869,38 @@ fn drive_files_view(app: &App) -> Element<'_, Message> {
                         .padding([6, 10])
                         .style(theme::button_secondary)
                         .on_press(Message::CancelNewFolder),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(theme::card_white_style),
+        );
+    }
+
+    if let Some(ren) = app.rename_item_draft.as_ref().filter(|r| !r.in_browser) {
+        col = col.push(
+            container(
+                row![
+                    text(format!("Rename '{}':", ren.original_name))
+                        .size(12)
+                        .color(c.text_primary),
+                    text_input("New name", &ren.draft)
+                        .on_input(Message::RenameItemDraftChanged)
+                        .on_submit(Message::SubmitRenameItem)
+                        .padding([6, 10])
+                        .size(12)
+                        .width(Length::Fixed(240.0))
+                        .style(theme::clean_text_input),
+                    button(text("Save").size(12))
+                        .padding([6, 12])
+                        .style(theme::button_primary)
+                        .on_press(Message::SubmitRenameItem),
+                    button(text("Cancel").size(12))
+                        .padding([6, 10])
+                        .style(theme::button_secondary)
+                        .on_press(Message::CancelRenameItem),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -978,33 +1027,41 @@ fn drive_files_view(app: &App) -> Element<'_, Message> {
                         Message::DashSelectFile(entry.path.clone())
                     };
 
+                    let row_btn = button(
+                        row![
+                            row![icon, text(&entry.name).size(12).color(c.text_primary)]
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .width(Length::FillPortion(5)),
+                            text(mod_label)
+                                .size(11)
+                                .color(c.text_muted)
+                                .width(Length::FillPortion(3)),
+                            text(type_label)
+                                .size(11)
+                                .color(c.text_muted)
+                                .width(Length::FillPortion(2)),
+                            text(size_label)
+                                .size(11)
+                                .color(c.text_muted)
+                                .width(Length::FillPortion(2)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(theme::file_row_button(is_sel))
+                    .on_press(msg);
+
                     rows_col = rows_col.push(
-                        button(
-                            row![
-                                row![icon, text(&entry.name).size(12).color(c.text_primary)]
-                                    .spacing(8)
-                                    .align_y(Alignment::Center)
-                                    .width(Length::FillPortion(5)),
-                                text(mod_label)
-                                    .size(11)
-                                    .color(c.text_muted)
-                                    .width(Length::FillPortion(3)),
-                                text(type_label)
-                                    .size(11)
-                                    .color(c.text_muted)
-                                    .width(Length::FillPortion(2)),
-                                text(size_label)
-                                    .size(11)
-                                    .color(c.text_muted)
-                                    .width(Length::FillPortion(2)),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        )
-                        .width(Length::Fill)
-                        .padding([8, 12])
-                        .style(theme::file_row_button(is_sel))
-                        .on_press(msg),
+                        mouse_area(row_btn).on_right_press(Message::OpenFileContextMenu {
+                            path: entry.path.clone(),
+                            name: entry.name.clone(),
+                            is_dir: entry.is_dir,
+                            dest_dir: app.dash_current_path.clone(),
+                            in_browser: false,
+                        }),
                     );
                 }
                 scrollable(rows_col).height(Length::Fill).into()
@@ -1013,11 +1070,17 @@ fn drive_files_view(app: &App) -> Element<'_, Message> {
     };
 
     col = col.push(
-        container(column![table_header, files_body].spacing(6).height(Length::Fill))
-            .padding(10)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::card_white_style),
+        mouse_area(
+            container(column![table_header, files_body].spacing(6).height(Length::Fill))
+                .padding(10)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::card_white_style),
+        )
+        .on_right_press(Message::OpenFolderContextMenu {
+            dest_dir: app.dash_current_path.clone(),
+            in_browser: false,
+        }),
     );
     col.height(Length::Fill).into()
 }

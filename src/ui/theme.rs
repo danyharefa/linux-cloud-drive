@@ -763,3 +763,51 @@ pub fn table_row_style(striped: bool) -> impl Fn(&Theme) -> container::Style {
         }
     }
 }
+
+pub fn context_menu_card_style(theme: &Theme) -> container::Style {
+    let c = from_theme(theme);
+    container::Style {
+        background: Some(Background::Color(c.bg_card)),
+        border: Border {
+            color: c.border_ui,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        shadow: Shadow::default(),
+        ..Default::default()
+    }
+}
+
+pub fn context_menu_item_button(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let c = from_theme(theme);
+        let (bg, fg) = match status {
+            button::Status::Disabled => (c.bg_card, c.text_muted),
+            button::Status::Hovered | button::Status::Pressed => {
+                if danger {
+                    (c.status_danger_bg, c.status_danger)
+                } else {
+                    (c.bg_hover, c.text_primary)
+                }
+            }
+            button::Status::Active => (
+                c.bg_card,
+                if danger {
+                    c.status_danger
+                } else {
+                    c.text_primary
+                },
+            ),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: bg,
+                width: 0.0,
+                radius: 5.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}

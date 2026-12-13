@@ -995,6 +995,312 @@ pub async fn create_remote_dir(
     Ok(format!("Created folder '{clean}' on cloud drive."))
 }
 
+/// Validates a single file or folder name for create/rename operations.
+pub fn validate_item_name(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("Name cannot be empty.".to_string());
+    }
+    if clean.len() > 120
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains('\0')
+        || clean.chars().any(char::is_control)
+        || clean == "."
+        || clean == ".."
+    {
+        return Err("Name contains invalid path characters.".to_string());
+    }
+    Ok(clean.to_string())
+}
+
+/// Prevents accidental deletion of root paths, home directory, or configured drive mount roots.
+pub fn validate_deletable_path(path: &str, protected_roots: &[String]) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with('-') {
+        return Err("Invalid path for deletion.".to_string());
+    }
+    let normalized = if trimmed == "/" {
+        "/"
+    } else {
+        trimmed.trim_end_matches(['/', '\\'])
+    };
+    if normalized.is_empty() || normalized == "/" || security::is_windows_drive_letter(normalized) {
+        return Err("Refusing to delete a root drive or filesystem root.".to_string());
+    }
+    if crate::engine::browser::is_remote_path(trimmed) {
+        if let Some((_, rest)) = trimmed.split_once(':') {
+            if rest.trim_matches('/').is_empty() {
+                return Err("Refusing to delete an entire cloud remote root.".to_string());
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_str = home.to_string_lossy();
+        let home_norm = home_str.trim().trim_end_matches(['/', '\\']);
+        if !home_norm.is_empty() && normalized == home_norm {
+            return Err("Refusing to delete your Home directory.".to_string());
+        }
+    }
+    for root in protected_roots {
+        let root_norm = root.trim().trim_end_matches(['/', '\\']);
+        if !root_norm.is_empty() && normalized == root_norm {
+            return Err("Refusing to delete a drive mount root directory.".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn unique_local_copy_target(dest_dir: &std::path::Path, original_name: &str, is_dir: bool) -> PathBuf {
+    let direct = dest_dir.join(original_name);
+    if !direct.exists() {
+        return direct;
+    }
+    let (stem, ext) = if is_dir {
+        (original_name, "")
+    } else if let Some((s, e)) = original_name.rsplit_once('.') {
+        if !s.is_empty() {
+            (s, e)
+        } else {
+            (original_name, "")
+        }
+    } else {
+        (original_name, "")
+    };
+    for idx in 1..=999 {
+        let suffix = if idx == 1 {
+            " (copy)".to_string()
+        } else {
+            format!(" (copy {idx})")
+        };
+        let candidate_name = if ext.is_empty() {
+            format!("{stem}{suffix}")
+        } else {
+            format!("{stem}{suffix}.{ext}")
+        };
+        let candidate = dest_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest_dir.join(format!("{original_name}-{}", uuid::Uuid::new_v4().simple()))
+}
+
+/// Copies or moves (Cut) a file or folder into `dest_dir` across local mounts or cloud remotes.
+pub async fn paste_item(
+    bin: PathBuf,
+    src_path: String,
+    src_name: String,
+    src_is_dir: bool,
+    dest_dir: String,
+    is_cut: bool,
+) -> Result<String, String> {
+    let clean_name = validate_item_name(&src_name)?;
+    let src_is_remote = crate::engine::browser::is_remote_path(&src_path);
+    let dst_is_remote = crate::engine::browser::is_remote_path(&dest_dir);
+
+    if !src_is_remote && !dst_is_remote {
+        let src = PathBuf::from(&src_path);
+        let dst_root = PathBuf::from(&dest_dir);
+        let meta = tokio::fs::metadata(&src)
+            .await
+            .map_err(|e| format!("Source '{clean_name}' is no longer accessible: {e}"))?;
+        let is_dir = meta.is_dir();
+
+        if let (Ok(canon_src), Ok(canon_dst_root)) =
+            (std::fs::canonicalize(&src), std::fs::canonicalize(&dst_root))
+        {
+            if is_dir && canon_dst_root.starts_with(&canon_src) {
+                return Err(format!(
+                    "Cannot paste folder '{clean_name}' into itself or its own subfolder."
+                ));
+            }
+            let direct_dst = canon_dst_root.join(&clean_name);
+            if is_cut && canon_src == direct_dst {
+                return Err(format!("'{clean_name}' is already in this folder."));
+            }
+        }
+
+        if is_cut {
+            let target = dst_root.join(&clean_name);
+            if target.exists() {
+                return Err(format!(
+                    "An item named '{clean_name}' already exists in this folder."
+                ));
+            }
+            if tokio::fs::rename(&src, &target).await.is_ok() {
+                return Ok(format!("Moved '{clean_name}' to '{dest_dir}'."));
+            }
+            // Cross-filesystem move fallback: copy fully first, only remove source on verified success.
+            let src_clone = src.clone();
+            let target_clone = target.clone();
+            if is_dir {
+                tokio::task::spawn_blocking(move || copy_dir_recursive_sync(&src_clone, &target_clone))
+                    .await
+                    .map_err(|e| format!("Folder move task failed: {e}"))??;
+                tokio::fs::remove_dir_all(&src)
+                    .await
+                    .map_err(|e| format!("Copied '{clean_name}', but failed to remove original: {e}"))?;
+            } else {
+                tokio::fs::copy(&src, &target)
+                    .await
+                    .map_err(|e| format!("Failed to copy '{clean_name}' during move: {e}"))?;
+                tokio::fs::remove_file(&src)
+                    .await
+                    .map_err(|e| format!("Copied '{clean_name}', but failed to remove original: {e}"))?;
+            }
+            return Ok(format!("Moved '{clean_name}' to '{dest_dir}'."));
+        }
+
+        let target = unique_local_copy_target(&dst_root, &clean_name, is_dir);
+        let final_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&clean_name)
+            .to_string();
+        if is_dir {
+            let src_clone = src.clone();
+            let target_clone = target.clone();
+            let copied = tokio::task::spawn_blocking(move || {
+                copy_dir_recursive_sync(&src_clone, &target_clone)
+            })
+            .await
+            .map_err(|e| format!("Folder copy task failed: {e}"))??;
+            return Ok(format!(
+                "Copied folder '{final_name}' ({copied} file(s)) to '{dest_dir}'."
+            ));
+        }
+        tokio::fs::copy(&src, &target)
+            .await
+            .map_err(|e| format!("Failed to copy '{clean_name}': {e}"))?;
+        return Ok(format!("Copied '{final_name}' to '{dest_dir}'."));
+    }
+
+    let remote_target = crate::engine::browser::join_path(&dest_dir, &clean_name);
+    if remote_target == src_path {
+        return Err(format!("'{clean_name}' is already in this folder."));
+    }
+    let subcmd = match (is_cut, src_is_dir) {
+        (true, true) => "move",
+        (true, false) => "moveto",
+        (false, true) => "copy",
+        (false, false) => "copyto",
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args([subcmd, "--", &src_path, &remote_target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    platform::configure_child_process(&mut cmd);
+
+    let output = tokio::time::timeout(Duration::from_secs(300), cmd.output())
+        .await
+        .map_err(|_| "Paste operation timed out after 5 minutes.".to_string())?
+        .map_err(|e| format!("Failed to run paste command: {e}"))?;
+    if !output.status.success() {
+        return Err(concise_engine_error(&String::from_utf8_lossy(&output.stderr)));
+    }
+    let verb = if is_cut { "Moved" } else { "Copied" };
+    Ok(format!("{verb} '{clean_name}' to '{dest_dir}'."))
+}
+
+/// Renames a file or folder inside a mounted local drive or cloud remote.
+pub async fn rename_item(
+    bin: PathBuf,
+    item_path: String,
+    new_name: String,
+    is_dir: bool,
+) -> Result<String, String> {
+    let clean = validate_item_name(&new_name)?;
+    let parent = crate::engine::browser::parent_path(&item_path)
+        .ok_or_else(|| "Cannot rename a root directory.".to_string())?;
+    let new_path = crate::engine::browser::join_path(&parent, &clean);
+    if new_path == item_path {
+        return Ok(format!("Name unchanged ('{clean}')."));
+    }
+
+    if !crate::engine::browser::is_remote_path(&item_path) {
+        let dst = PathBuf::from(&new_path);
+        if dst.exists() {
+            return Err(format!("An item named '{clean}' already exists here."));
+        }
+        tokio::fs::rename(&item_path, &dst)
+            .await
+            .map_err(|e| format!("Failed to rename to '{clean}': {e}"))?;
+        return Ok(format!("Renamed to '{clean}'."));
+    }
+
+    let subcmd = if is_dir { "move" } else { "moveto" };
+    let mut cmd = Command::new(bin);
+    cmd.args([subcmd, "--", &item_path, &new_path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    platform::configure_child_process(&mut cmd);
+
+    let output = tokio::time::timeout(SHORT_CMD_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| format!("Timed out renaming to '{clean}'."))?
+        .map_err(|e| format!("Failed to rename item: {e}"))?;
+    if !output.status.success() {
+        return Err(concise_engine_error(&String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(format!("Renamed to '{clean}'."))
+}
+
+/// Permanently deletes a file or folder after validating it is not a protected root path.
+pub async fn delete_item(
+    bin: PathBuf,
+    item_path: String,
+    is_dir: bool,
+    protected_roots: Vec<String>,
+) -> Result<String, String> {
+    validate_deletable_path(&item_path, &protected_roots)?;
+    let display_name = item_path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or(&item_path)
+        .to_string();
+
+    if !crate::engine::browser::is_remote_path(&item_path) {
+        let p = PathBuf::from(&item_path);
+        let meta = tokio::fs::symlink_metadata(&p)
+            .await
+            .map_err(|e| format!("Cannot inspect '{display_name}': {e}"))?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            tokio::fs::remove_dir_all(&p)
+                .await
+                .map_err(|e| format!("Failed to delete folder '{display_name}': {e}"))?;
+        } else {
+            tokio::fs::remove_file(&p)
+                .await
+                .map_err(|e| format!("Failed to delete file '{display_name}': {e}"))?;
+        }
+        return Ok(format!("Deleted '{display_name}'."));
+    }
+
+    let subcmd = if is_dir { "purge" } else { "deletefile" };
+    let mut cmd = Command::new(bin);
+    cmd.args([subcmd, "--", &item_path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    platform::configure_child_process(&mut cmd);
+
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| format!("Timed out deleting '{display_name}'."))?
+        .map_err(|e| format!("Failed to delete '{display_name}': {e}"))?;
+    if !output.status.success() {
+        return Err(concise_engine_error(&String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(format!("Deleted '{display_name}'."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,6 +1356,83 @@ mod tests {
         )
         .await;
         assert!(res_cycle.is_err(), "copying folder into its own subfolder must fail");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn copy_cut_paste_rename_and_delete_work_and_block_protected_roots() {
+        let base = std::env::temp_dir().join(format!("lcd-fileops-test-{}", uuid::Uuid::new_v4()));
+        let dir_a = base.join("folder_a");
+        let dir_b = base.join("folder_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("notes.txt");
+        std::fs::write(&file_a, b"cloud-data").unwrap();
+        let dummy = PathBuf::from("nonexistent");
+
+        // 1. Copy into same folder auto-generates `notes (copy).txt`
+        let copy_same = paste_item(
+            dummy.clone(),
+            file_a.to_string_lossy().into_owned(),
+            "notes.txt".to_string(),
+            false,
+            dir_a.to_string_lossy().into_owned(),
+            false,
+        )
+        .await
+        .expect("copy in same folder should duplicate");
+        assert!(copy_same.contains("notes (copy).txt"));
+        assert!(dir_a.join("notes (copy).txt").is_file());
+
+        // 2. Cut (move) duplicate into folder_b
+        let moved = paste_item(
+            dummy.clone(),
+            dir_a.join("notes (copy).txt").to_string_lossy().into_owned(),
+            "notes (copy).txt".to_string(),
+            false,
+            dir_b.to_string_lossy().into_owned(),
+            true,
+        )
+        .await
+        .expect("cut/paste move should succeed");
+        assert!(moved.contains("Moved"));
+        assert!(!dir_a.join("notes (copy).txt").exists());
+        assert!(dir_b.join("notes (copy).txt").is_file());
+
+        // 3. Rename inside folder_b
+        let renamed = rename_item(
+            dummy.clone(),
+            dir_b.join("notes (copy).txt").to_string_lossy().into_owned(),
+            "final.txt".to_string(),
+            false,
+        )
+        .await
+        .expect("rename should succeed");
+        assert!(renamed.contains("final.txt"));
+        assert!(dir_b.join("final.txt").is_file());
+
+        // 4. Reject invalid names & protected root deletion
+        assert!(validate_item_name("../evil").is_err());
+        assert!(validate_deletable_path("/", &[]).is_err());
+        assert!(validate_deletable_path("my_drive:", &[]).is_err());
+        assert!(validate_deletable_path(
+            &dir_b.to_string_lossy(),
+            &[dir_b.to_string_lossy().into_owned()]
+        )
+        .is_err());
+
+        // 5. Delete file cleanly
+        let deleted = delete_item(
+            dummy,
+            dir_b.join("final.txt").to_string_lossy().into_owned(),
+            false,
+            vec![dir_b.to_string_lossy().into_owned()],
+        )
+        .await
+        .expect("delete should succeed");
+        assert!(deleted.contains("final.txt"));
+        assert!(!dir_b.join("final.txt").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

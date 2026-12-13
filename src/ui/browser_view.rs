@@ -4,7 +4,7 @@ use crate::engine::account_ops;
 use crate::engine::browser::{self, LsEntry};
 use crate::ui::app::{format_bytes, App, BrowserLoadState, Message};
 use crate::ui::theme;
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input, Space};
 use iced::{Alignment, Element, Length};
 
 pub fn view(app: &App) -> Element<'_, Message> {
@@ -155,6 +155,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .style(theme::button_primary)
             .padding([7, 14]),
     ]
+    .push_maybe(app.file_clipboard.as_ref().map(|clip| {
+        let verb = if clip.op == crate::ui::app::FileClipboardOp::Cut {
+            "Move"
+        } else {
+            "Paste"
+        };
+        button(text(format!("{verb} '{}'", clip.name)).size(12))
+            .on_press(Message::FilePaste {
+                dest_dir: app.browser_loaded_path.clone(),
+                in_browser: true,
+            })
+            .style(theme::button_secondary)
+            .padding([7, 12])
+    }))
     .spacing(8)
     .align_y(Alignment::Center);
 
@@ -255,8 +269,45 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 ))
                 .width(Length::Fill),
             table_header,
-            list_body,
+            mouse_area(
+                container(list_body)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_right_press(Message::OpenFolderContextMenu {
+                dest_dir: app.browser_loaded_path.clone(),
+                in_browser: true,
+            }),
         ]
+        .push_maybe(app.rename_item_draft.as_ref().filter(|r| r.in_browser).map(|ren| {
+            container(
+                row![
+                    text(format!("Rename '{}':", ren.original_name))
+                        .size(12)
+                        .color(c.text_primary),
+                    text_input("New name", &ren.draft)
+                        .on_input(Message::RenameItemDraftChanged)
+                        .on_submit(Message::SubmitRenameItem)
+                        .padding([6, 10])
+                        .size(12)
+                        .width(Length::Fixed(240.0))
+                        .style(theme::clean_text_input),
+                    button(text("Save").size(12))
+                        .padding([6, 12])
+                        .style(theme::button_primary)
+                        .on_press(Message::SubmitRenameItem),
+                    button(text("Cancel").size(12))
+                        .padding([6, 10])
+                        .style(theme::button_secondary)
+                        .on_press(Message::CancelRenameItem),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(theme::subtle_box_style)
+        }))
         .spacing(10)
         .height(Length::Fill),
     )
@@ -404,9 +455,16 @@ fn render_tree_entry<'a>(
         .into()
     };
 
+    let wrapped_row = mouse_area(row_element).on_right_press(Message::OpenFileContextMenu {
+        path: full_path.clone(),
+        name: entry.name.clone(),
+        is_dir: entry.is_dir,
+        dest_dir: parent_path.to_string(),
+        in_browser: true,
+    });
     *row_idx += 1;
     let out_tmp = std::mem::replace(out, column![]);
-    *out = out_tmp.push(row_element);
+    *out = out_tmp.push(wrapped_row);
 
     if entry.is_dir && app.browser_expanded_paths.contains(&full_path) {
         if let Some(children) = app.browser_cache.get(&full_path) {
