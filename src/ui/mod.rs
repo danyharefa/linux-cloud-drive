@@ -1,0 +1,10 @@
+pub mod add_account_modal;
+pub mod app;
+pub mod browser_view;
+pub mod confirm_modal;
+pub mod dashboard_view;
+pub mod logs_view;
+pub mod settings_view;
+pub mod sidebar;
+pub mod sync_chart;
+pub mod theme;

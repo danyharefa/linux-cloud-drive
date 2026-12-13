@@ -1,0 +1,34 @@
+# Build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Secrets & environment (NEVER commit)
+.env
+.env.*
+!.env.example
+.dev.vars
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+client_secret*.json
+google-oauth.json
+credentials.json
+token.json
+*.conf
+
+# Per-user runtime data (NEVER commit)
+accounts.json
+settings.json
+history.json
+*.log
